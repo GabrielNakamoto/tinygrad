@@ -62,6 +62,13 @@ def floormod_to_mod(a:UOp, b:UOp) -> UOp:
   return r + (r.ne(0) & (a<0).ne(b<0)).where(b, b.const_like(0))
 
 powers_of_two: dict[int, int] = {2**i:i for i in range(64)}
+# a const, bare or typed (a CAST of a weak CONST)
+def tcvar(name:str) -> UPat: return UPat.any(UPat(Ops.CONST, name=name), UPat(Ops.CAST, name=name, src=(UPat(Ops.CONST),)))
+# f applied to each leaf of a const or a select of consts, None if any leaf isn't a const or f returns None
+def cmap(d:UOp, f:Callable) -> UOp|None:
+  if d.op is Ops.CONST or (d.op is Ops.CAST and d.src[0].op is Ops.CONST): return None if (v:=f(d.val)) is None else d.const_like(v)
+  if d.op is Ops.WHERE and (a:=cmap(d.src[1], f)) is not None and (b:=cmap(d.src[2], f)) is not None: return d.src[0].where(a, b)
+  return None
 @functools.cache
 def get_simplifying_rewrite_patterns(ops:tuple[Ops, ...]) -> PatternMatcher:
   # these are rewrites that make things simpler
@@ -86,20 +93,23 @@ def get_late_rewrite_patterns(ops:tuple[Ops, ...], disable_fast_idiv:bool) -> Pa
     lambda x,y: (x | y).logical_not())]
   # rewrite MUL/TRUNCDIV to SHL+SHR: x*(2**y) -> shl(x,y) and x//(2**y) -> shr(x,y)
   if Ops.SHL in ops: pat += [(UPat.var("x", dtypes.ints)*UPat.cvar("c"), lambda c,x: x << v if (v:=powers_of_two.get(c.val, 0)) else None)]
+  # nonnegative TRUNCMOD by 2**v (or a select of them) -> x & (2**v-1)
+  if Ops.AND in ops: pat += [(UPat(Ops.TRUNCMOD, src=(UPat.var("x", dtypes.ints), UPat.var("d"))),
+    lambda x,d: x & m if x.vmin >= 0 and (m:=cmap(d, lambda v: v-1 if v in powers_of_two else None)) is not None else None)]
   if Ops.SHR in ops:
-    # uint TRUNCDIV by 2**v -> x >> v (DIV is lowered to TRUNCDIV by the rule above before reaching here)
-    pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.uints), UPat.cvar("c"))),
-      lambda x,c: x >> v if (v:=powers_of_two.get(c.val, 0)) else None)]
+    # nonnegative TRUNCDIV by 2**v (or a select of them) -> x >> v (DIV is lowered to TRUNCDIV by the rule above before reaching here)
+    pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.ints), UPat.var("d"))),
+      lambda x,d: x >> v if x.vmin >= 0 and (v:=cmap(d, powers_of_two.get)) is not None else None)]
     # signed TRUNCDIV by 2**v -> (x + (x<0 ? c-1 : 0)) >> v
-    pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.ints), UPat.cvar("c"))),
+    pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.ints), tcvar("c"))),
       lambda x,c: (x+(l.const_like(l.vmin) if (l:=(x<0)).vmin==l.vmax else l).where(c-1, 0)) >> v
         if (v:=powers_of_two.get(c.val, 0)) else None)]
     if not disable_fast_idiv:
       # fast_idiv handles non-pow2 divisors on non-negative inputs
-      pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.ints), UPat.cvar("d"))), lambda ctx, x, d: fast_idiv(ctx, x, d.val))]
+      pat += [(UPat(Ops.TRUNCDIV, src=(UPat.var("x", dtypes.ints), tcvar("d"))), lambda ctx, x, d: fast_idiv(ctx, x, d.val))]
       # rewrite raw TRUNCMOD -> x - d*fast_idiv(x,d), only when fast_idiv can actually divide;
       # avoids disturbing floormod_to_mod's general-path output (which uses Ops.TRUNCMOD as an implementation detail)
-      pat += [(UPat(Ops.TRUNCMOD, src=(UPat.var("x", dtypes.ints), UPat.cvar("d"))),
+      pat += [(UPat(Ops.TRUNCMOD, src=(UPat.var("x", dtypes.ints), tcvar("d"))),
         lambda ctx, x, d: x - d * q if (q:=fast_idiv(ctx, x, d.val)) is not None else None)]
   if Ops.NEG in ops:
     pat += [(UPat.var('x')*UPat.cvar('c'), lambda ctx,x,c: x.alu(Ops.NEG) if c.val == x.dtype.const(-1) else None)]

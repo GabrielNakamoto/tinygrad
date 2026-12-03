@@ -1,5 +1,6 @@
-import itertools
-from tinygrad.dtype import DType, AddrSpace
+import itertools, heapq
+from typing import Callable
+from tinygrad.dtype import DType, AddrSpace, dtypes
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher
 from tinygrad.renderer import Renderer
 
@@ -16,7 +17,7 @@ class IselContext:
     self.reg_n = itertools.count()
     # register buffers indexed at runtime can't be split into one register per element
     self.indexed_regs = {u.src[0].without_after for u in sink.toposort() if u.op is Ops.INDEX and u.addrspace is AddrSpace.REG
-                         and u.src[1].op is not Ops.CONST} if sink is not None else set()
+                         and (u.src[1].src[0] if u.src[1].op is Ops.CAST else u.src[1]).op is not Ops.CONST} if sink is not None else set()
   def vreg(self, dtype:DType, choices:tuple[UOp, ...], shape=()): return vreg(next(self.reg_n), dtype, choices, shape=shape)
 
 # the registers an ins defines exist in the src of NATIVE, with additional definitions in an AFTER
@@ -40,9 +41,58 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
   return {p:(r,) if (r:=physical_reg(p)) is not None else operands[i+1].src
           for i,p in enumerate(operands) if p.op in (Ops.PARAM, Ops.BUFFER) and p.addrspace is AddrSpace.REG}
 
+# list schedule each straight line block: issue the first ready instruction in program order, stall only when none is ready
+# fences (control flow, side effects, physical registers) stay in place and bound the blocks
+def is_fence(u:UOp) -> bool:
+  if u.op in (Ops.CAST, Ops.BITCAST, Ops.CONST): return False
+  return u.op is not Ops.CALL or u.dtype is dtypes.void or any(physical_reg(p) is not None for p in register_choices(u))
+
+def schedule_block(block:list[UOp], latency:Callable[[UOp], int]) -> list[UOp]:
+  pos = {u:i for i,u in enumerate(block)}
+  deps: list[set[int]] = [{pos[s] for s in u.src if s in pos} for u in block]
+  last_def: dict[UOp, int] = {}
+  readers: dict[UOp, list[int]] = {}
+  # a virtual register defined in place orders after its earlier readers and definition
+  for i,u in enumerate(block):
+    for v in {v for s in u.src if (v:=vdef(s)) is not None}:
+      if v in last_def: deps[i].add(last_def[v])
+      readers.setdefault(v, []).append(i)
+    for v in register_choices(u):
+      deps[i].update(j for j in readers.get(v, []) + ([last_def[v]] if v in last_def else []) if j != i)
+      last_def[v], readers[v] = i, []
+  succs: list[list[int]] = [[] for _ in block]
+  for i,d in enumerate(deps):
+    for j in d: succs[j].append(i)
+  indeg, ready_at = [len(d) for d in deps], [0]*len(block)
+  waiting, avail, out, t = [(0, i) for i in range(len(block)) if not deps[i]], list[int](), list[UOp](), 0
+  heapq.heapify(waiting)
+  while waiting or avail:
+    while waiting and waiting[0][0] <= t: heapq.heappush(avail, heapq.heappop(waiting)[1])
+    if not avail:
+      t = waiting[0][0]
+      continue
+    out.append(u:=block[i:=heapq.heappop(avail)])
+    issue, lat = t, latency(u)
+    t += lat > 0
+    for j in succs[i]:
+      ready_at[j], indeg[j] = max(ready_at[j], issue+lat), indeg[j]-1
+      if indeg[j] == 0: heapq.heappush(waiting, (ready_at[j], j))
+  assert len(out) == len(block)
+  return out
+
+def list_schedule(uops:list[UOp], latency:Callable[[UOp], int]) -> list[UOp]:
+  out, block = list[UOp](), list[UOp]()
+  for u in uops:
+    if is_fence(u):
+      out += schedule_block(block, latency) + [u]
+      block = []
+    else: block.append(u)
+  return out + schedule_block(block, latency)
+
 class LinearContext:
   def __init__(self, ren:'ISARenderer'): self.ren, self.stack_size = ren, 0
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
+  def schedule(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")
 
 class ISARenderer(Renderer):

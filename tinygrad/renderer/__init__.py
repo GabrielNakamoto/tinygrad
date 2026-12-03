@@ -107,6 +107,10 @@ class Renderer:
   inline_prefix: str|None = None
   # TODO: make this generic with a list of supported types
   supports_float4: bool = True
+  # coalesced 8 bit load lengths, the renderer extracts the bytes itself
+  byte_load_widths: tuple[int, ...] = ()
+  # unroll the innermost reduce loops while the upcast size stays within this, for backends that don't unroll loops themselves
+  unroll_reduce_max: int = 0
   has_local: bool = True
   has_shared: bool = True
   # NOTE: these two should be in (x,y,z) order to match the max_sizes argument in get_grouped_dims

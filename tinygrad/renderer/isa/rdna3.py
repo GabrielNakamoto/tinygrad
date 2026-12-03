@@ -3,14 +3,14 @@ from __future__ import annotations
 import itertools, functools, operator
 from enum import Enum, auto
 from tinygrad.dtype import dtypes, AddrSpace, DType, InvalidType, bitcast, to_storage_scalar
-from tinygrad.helpers import Target, unwrap
+from tinygrad.helpers import Target, unwrap, ContextVar
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, GroupOp
 from tinygrad.renderer.amd.elf import assemble_linear
 from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
 from tinygrad.codegen.decomp.op import fast_idiv
 import tinygrad.renderer.amd.dsl as dsl
 import tinygrad.runtime.autogen.amd.rdna3.ins as RDNA3Ops
-from tinygrad.renderer.isa import IselContext, ISARenderer, LinearContext, vreg, regs, vdef, rdef, register_choices
+from tinygrad.renderer.isa import IselContext, ISARenderer, LinearContext, vreg, regs, vdef, rdef, register_choices, list_schedule
 from tinygrad.renderer.cstyle import create_non_native_float_pats, pm_manual_bf16_cast
 from tinygrad.renderer.tc import pm_validate_wmma_rdna3, get_amd
 
@@ -212,7 +212,21 @@ def route_cast(y:UOp, x:UOp) -> UOp|None:
   if dtypes.is_float(d) and s in narrow: return y.cast(i32(s)).cast(d)
   return None
 
+# **** scheduling ****
+SCHED = ContextVar("SCHED", 1)
+# cycles until a result can be read: memory is far, valu results take a few cycles, the rest emit no instruction
+def latency(u:UOp) -> int:
+  if u.op is not Ops.CALL: return 0
+  if isinstance(op:=u.body.arg.code, PseudoOps): return 1 if op is PseudoOps.EXTRACT_REG else 0
+  if op.func in (RDNA3Ops.GLOBAL, RDNA3Ops.SCRATCH): return 200
+  if op.func in (RDNA3Ops.SMEM, RDNA3Ops.DS): return 40
+  return 5
+
 # **** lowering passes ****
+# vmin/vmax, with a right shift by a variable amount bounded by its nonnegative source
+def bounds(y:UOp) -> tuple:
+  if y.op is Ops.SHR and y.src[1].vmin >= 0 and (b:=bounds(y.src[0]))[0] >= 0: return 0, b[1]
+  return y.vmin, y.vmax
 dwints = dtypes.int8s + dtypes.int16s + dtypes.int32s
 extra_matcher = PatternMatcher([
   (UPat.cvar("c", dtypes.bfloat16), lambda c: UOp.const(c.val if isinstance(c.val, InvalidType) else
@@ -231,6 +245,7 @@ extra_matcher = PatternMatcher([
   (UPat(Ops.TRUNCDIV, dtypes.ints, (UPat.var("a"), UPat.var("b")), name="x"), idiv),
   (UPat(Ops.MAX, dtypes.int64s, src=(UPat.var("a"), UPat.var("b"))), lambda a,b: (a < b).where(b, a)),
   (UPat(Ops.MULACC, dtypes.ints, src=(UPat.var("a"), UPat.var("b"), UPat.var("c"))), lambda a,b,c: a*b + c),
+  (UPat.var("a", dtypes.floats)*UPat.var("b")+UPat.var("c"), lambda a,b,c: a.alu(Ops.MULACC, b, c)),
   # **** no bool casting ****
   (UPat.var("x").cast(dtypes.bool), lambda x: x.alu(Ops.CMPEQ, const(1, x.dtype))),
   (UPat.var("y", dtypes.bool).cast(name="x"), lambda y,x: y.where(const(1, x.dtype), const(0, x.dtype))),
@@ -256,6 +271,9 @@ pre_isel_matcher = PatternMatcher([
   # **** i8/i16/i32 *****
   (UPat(Ops.MUL, (dtypes.int16,dtypes.int32), name="x"), lambda x: recast(x, dtypes.uint32)),
   (UPat(GroupOp.ALU-{Ops.WHERE}, dtypes.int8s, name="x"), lambda x: recast(x, i32(x.dtype))),
+  # a narrowing cast that's widened again is a noop when the value already fits
+  (UPat.var("y", dtypes.int32s).cast(dtypes.int8s+dtypes.int16s, name="n").cast(dtypes.int32s, name="w"),
+    lambda y,n,w: y.bitcast(w.dtype) if n.dtype.min <= bounds(y)[0] and bounds(y)[1] <= n.dtype.max else None),
   # **** vectors ****
   (UPat(Ops.INDEX, src=(UPat(Ops.STACK, name="v"), UPat.var("i"))), lambda v,i: v.src[const_val(i)] if is_const(i) else None),
   (UPat(Ops.BITCAST, src=(UPat(Ops.STACK, name="v"),), name="x"), lambda v,x:
@@ -458,6 +476,7 @@ def encode(x:UOp):
 
 class RDNA3LinearContext(LinearContext):
   # spilled registers get per workitem scratch bytes
+  def schedule(self, uops:list[UOp]) -> list[UOp]: return list_schedule(uops, latency) if SCHED else uops
   def assign_spill_slot(self, r:UOp) -> int:
     if (slot:=self.stack_size) + 4*len(lanes(r)) > 4096: raise RuntimeError("out of scratch offsets")
     self.stack_size += 4*len(lanes(r))
@@ -465,7 +484,7 @@ class RDNA3LinearContext(LinearContext):
 
 class RDNA3Renderer(ISARenderer):
   device = "AMD"
-  has_shared, shared_max, packed_args = True, 65536, True
+  has_shared, shared_max, packed_args, byte_load_widths, unroll_reduce_max = True, 65536, True, (16, 8, 4), 64
   linear_ctx_type = RDNA3LinearContext
   extra_matcher, pre_isel_matcher, isel_matcher = extra_matcher, pre_isel_matcher, isel_matcher
   pre_regalloc_matcher, post_regalloc_matcher = pre_regalloc_matcher, post_regalloc_matcher
@@ -494,18 +513,29 @@ class RDNA3Renderer(ISARenderer):
       d[b] = sum(map(nbytes, d))
     spills = sum(map(nbytes, scr))
     WAITCNT = RDNA3Ops.s_waitcnt(simm16=0)
+    pending:set[int] = set()
+    def regs(inst, names=None):
+      return {r for n,f in inst._fields if not isinstance(f, dsl.FixedBitField) and (names is None or n in names)
+              and isinstance(v:=getattr(inst, n), dsl.Reg) for r in range(v.offset, v.offset+v.sz)}
     for u in lin.src:
       if u.op is Ops.RANGE: starts[u] = len(insts); continue
       if u.op is Ops.END: ends[u.src[1]] = len(insts); continue
       if u.op is not Ops.CALL: raise RuntimeError(f"cannot assemble {u.op}")
-      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, WAITCNT))
+      if isinstance(u.body.arg.code, dsl.Inst):
+        if pending: insts.append((None, WAITCNT)); pending.clear()
+        insts.append((None, u.body.arg.code)); continue
+      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, WAITCNT)); pending.clear()
       if op.func in (RDNA3Ops.DS, RDNA3Ops.SCRATCH):
         addr, off, buf, *data = u.src_without_body
         if is_const(buf): scratch = max(scratch, const_val(off) + 16)
         base = lds[buf.without_after] if op.func is RDNA3Ops.DS else scr.get(buf.without_after, spills)
         u = u.replace(src=(u.body, addr, const(const_val(off) + base), buf, *data))
-      insts.append((u, encode(u)))
-      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void: insts.append((None, WAITCNT))
+      inst = encode(u)
+      if pending and (op in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz) or pending & regs(inst)):
+        insts.append((None, WAITCNT)); pending.clear()
+      insts.append((u, inst))
+      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void:
+        pending |= regs(inst, ("sdata",) if op.func is RDNA3Ops.SMEM else ("vdst",))
     pcs = list(itertools.accumulate((inst.size() for _,inst in insts), initial=0))
     for call,inst in insts:
       if call is not None and call.body.arg.code in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz):

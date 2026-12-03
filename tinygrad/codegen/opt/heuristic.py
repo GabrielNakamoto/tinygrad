@@ -5,6 +5,12 @@ from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
 
+def unroll_reduces(k:Scheduler) -> Scheduler:
+  while (axes:=k.upcastable_dims(reduce=True)) and k.upcast_size() * k.full_shape[axes[-1]] <= k.ren.unroll_reduce_max:
+    try: k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (0, AxisType.UPCAST)))
+    except KernelOptError: break
+  return k
+
 def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # first try the tensor cores
   """ Attempts to apply a tensor core optimization to the kernel. If one exists and applies properly, return true, otherwise return false.
