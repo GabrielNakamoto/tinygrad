@@ -213,7 +213,7 @@ def route_cast(y:UOp, x:UOp) -> UOp|None:
   return None
 
 # **** scheduling ****
-SCHED = ContextVar("SCHED", 1)
+SCHED, SCHED_PRESSURE = ContextVar("SCHED", 1), ContextVar("SCHED_PRESSURE", 0)
 # cycles until a result can be read: memory is far, valu results take a few cycles, the rest emit no instruction
 def latency(u:UOp) -> int:
   if u.op is not Ops.CALL: return 0
@@ -547,9 +547,17 @@ TRANS = {op for name,op in vars(RDNA3Ops).items() if name.split("_")[:2] in [["v
 DELAY_ALU = ContextVar("DELAY_ALU", 1)
 VALU = (RDNA3Ops.VOP1, RDNA3Ops.VOP2, RDNA3Ops.VOP3, RDNA3Ops.VOP3P, RDNA3Ops.VOP3SD, RDNA3Ops.VOPC)
 
+# vop3sd ops write their carry to vcc, the carry-in ops read it, vopc e32 compares write vcc
+VCC_CMP = {op for name,op in vars(RDNA3Ops).items() if name.startswith("v_cmp") and name.endswith("_e32")}
+VCC_READ = (RDNA3Ops.v_add_co_ci_u32, RDNA3Ops.v_sub_co_ci_u32, RDNA3Ops.v_cndmask_b32_e32, RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz)
+def implicit_vcc(u:UOp) -> tuple[tuple[str, ...], tuple[str, ...]]:
+  if u.op is not Ops.CALL or isinstance(op:=u.body.arg.code, PseudoOps): return (), ()
+  return ("vcc",) if op in VCC_READ else (), ("vcc",) if op.func is RDNA3Ops.VOP3SD or op in VCC_CMP else ()
+
 class RDNA3LinearContext(LinearContext):
   # spilled registers get per workitem scratch bytes
-  def schedule(self, uops:list[UOp]) -> list[UOp]: return list_schedule(uops, latency) if SCHED else uops
+  def schedule(self, uops:list[UOp]) -> list[UOp]:
+    return list_schedule(uops, latency, dwords if SCHED_PRESSURE else None, implicit_vcc) if SCHED else uops
   def assign_spill_slot(self, r:UOp) -> int:
     if (slot:=self.stack_size) + 4*len(lanes(r)) > 4096: raise RuntimeError("out of scratch offsets")
     self.stack_size += 4*len(lanes(r))

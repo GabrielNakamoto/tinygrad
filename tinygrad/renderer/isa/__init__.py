@@ -3,6 +3,9 @@ from typing import Callable
 from tinygrad.dtype import DType, AddrSpace, dtypes
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher
 from tinygrad.renderer import Renderer
+from tinygrad.helpers import ContextVar
+
+AFTER_FENCE = ContextVar("AFTER_FENCE", 0)
 
 def physical_reg(u:UOp) -> UOp|None:
   from tinygrad.renderer.isa.rdna3 import physical_reg as rdna3_reg
@@ -44,14 +47,34 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
 # list schedule each straight line block: issue the first ready instruction in program order, stall only when none is ready
 # fences (control flow, side effects, physical registers) stay in place and bound the blocks
 def is_fence(u:UOp) -> bool:
-  if u.op in (Ops.CAST, Ops.BITCAST, Ops.CONST, Ops.AFTER): return False
+  if u.op in (Ops.CAST, Ops.BITCAST, Ops.CONST) or u.op is Ops.AFTER and not AFTER_FENCE: return False
   return u.op is not Ops.CALL or u.dtype is dtypes.void or any(physical_reg(p) is not None for p in register_choices(u))
 
-def schedule_block(block:list[UOp], latency:Callable[[UOp], int]) -> list[UOp]:
+# a value's registers are live from its definition to its last read. the schedule may not raise the block's peak pressure above the
+# original order's, at that limit it issues the ready instruction that frees the most registers
+def block_pressure(block:list[UOp], order:list[int], size:Callable[[UOp], int], live_out:set[UOp]) -> int:
+  reads = [{v for s in block[i].src if (v:=vdef(s)) is not None} for i in order]
+  left: dict[UOp, int] = {}
+  for r in reads:
+    for v in r: left[v] = left.get(v, 0) + 1
+  live, peak = 0, 0
+  for i,r in zip(order, reads):
+    if (d:=vdef(block[i])) is not None and block[i].op is Ops.CALL: live += size(d)
+    peak = max(peak, live)
+    for v in r:
+      left[v] -= 1
+      if left[v] == 0 and v not in live_out: live -= size(v)
+  return peak
+
+# implicit(u) names the registers an instruction reads and writes without them being its operands (the vcc carry of rdna3)
+Implicit = Callable[[UOp], tuple[tuple[str, ...], tuple[str, ...]]]
+
+def schedule_block(block:list[UOp], latency:Callable[[UOp], int], size:Callable[[UOp], int]|None=None, live_out:set[UOp]|None=None,
+                   implicit:Implicit|None=None) -> list[UOp]:
   pos = {u:i for i,u in enumerate(block)}
   deps: list[set[int]] = [{pos[s] for s in u.src if s in pos} for u in block]
-  last_def: dict[UOp, int] = {}
-  readers: dict[UOp, list[int]] = {}
+  last_def: dict[UOp|str, int] = {}
+  readers: dict[UOp|str, list[int]] = {}
   # a virtual register defined in place orders after its earlier readers and definition
   for i,u in enumerate(block):
     for v in {v for s in u.src if (v:=vdef(s)) is not None}:
@@ -60,18 +83,45 @@ def schedule_block(block:list[UOp], latency:Callable[[UOp], int]) -> list[UOp]:
     for v in register_choices(u):
       deps[i].update(j for j in readers.get(v, []) + ([last_def[v]] if v in last_def else []) if j != i)
       last_def[v], readers[v] = i, []
+    if implicit is not None:
+      ireads, iwrites = implicit(u)
+      for x in ireads:
+        if x in last_def: deps[i].add(last_def[x])
+        readers.setdefault(x, []).append(i)
+      for x in iwrites:
+        deps[i].update(j for j in readers.get(x, []) + ([last_def[x]] if x in last_def else []) if j != i)
+        last_def[x], readers[x] = i, []
   succs: list[list[int]] = [[] for _ in block]
   for i,d in enumerate(deps):
     for j in d: succs[j].append(i)
+  # register pressure bookkeeping
+  live_out = live_out or set()
+  reads = [{v for s in u.src if (v:=vdef(s)) is not None} for u in block]
+  defs = [vdef(u) if u.op is Ops.CALL else None for u in block]
+  left: dict[UOp, int] = {}
+  for r in reads:
+    for v in r: left[v] = left.get(v, 0) + 1
+  budget = block_pressure(block, list(range(len(block))), size, live_out) if size is not None else 0
+  def net(i:int) -> int:
+    assert size is not None
+    return (size(dv) if (dv:=defs[i]) is not None else 0) - sum(size(v) for v in reads[i] if left[v] == 1 and v not in live_out)
   indeg, ready_at = [len(d) for d in deps], [0]*len(block)
-  waiting, avail, out, t = [(0, i) for i in range(len(block)) if not deps[i]], list[int](), list[UOp](), 0
+  waiting, avail, out, t, live = [(0, i) for i in range(len(block)) if not deps[i]], list[int](), list[UOp](), 0, 0
   heapq.heapify(waiting)
   while waiting or avail:
     while waiting and waiting[0][0] <= t: heapq.heappush(avail, heapq.heappop(waiting)[1])
     if not avail:
       t = waiting[0][0]
       continue
-    out.append(u:=block[i:=heapq.heappop(avail)])
+    if size is not None and live + net(avail[0]) > budget:
+      i = min(avail, key=lambda j: (net(j), j))
+      avail.remove(i)
+      heapq.heapify(avail)
+    else: i = heapq.heappop(avail)
+    out.append(u:=block[i])
+    if size is not None:
+      live += net(i)
+      for v in reads[i]: left[v] -= 1
     issue, lat = t, latency(u)
     t += lat > 0
     for j in succs[i]:
@@ -80,14 +130,21 @@ def schedule_block(block:list[UOp], latency:Callable[[UOp], int]) -> list[UOp]:
   assert len(out) == len(block)
   return out
 
-def list_schedule(uops:list[UOp], latency:Callable[[UOp], int]) -> list[UOp]:
+def list_schedule(uops:list[UOp], latency:Callable[[UOp], int], size:Callable[[UOp], int]|None=None, implicit:Implicit|None=None) -> list[UOp]:
+  # the last position each value is read at, values read past a block stay live through it
+  last_read: dict[UOp, int] = {}
+  for i,u in enumerate(uops):
+    for s in u.src:
+      if (v:=vdef(s)) is not None: last_read[v] = i
   out, block = list[UOp](), list[UOp]()
-  for u in uops:
+  def flush(end:int) -> list[UOp]:
+    return schedule_block(block, latency, size, {v for u in block if (v:=vdef(u)) is not None and last_read.get(v, -1) >= end}, implicit)
+  for i,u in enumerate(uops):
     if is_fence(u):
-      out += schedule_block(block, latency) + [u]
+      out += flush(i) + [u]
       block = []
     else: block.append(u)
-  return out + schedule_block(block, latency)
+  return out + flush(len(uops))
 
 class LinearContext:
   def __init__(self, ren:'ISARenderer'): self.ren, self.stack_size = ren, 0
