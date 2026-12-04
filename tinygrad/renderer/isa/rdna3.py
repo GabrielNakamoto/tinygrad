@@ -515,8 +515,19 @@ class RDNA3Renderer(ISARenderer):
       d = scr if b.arg.name == "scratch" else lds
       d[b] = sum(map(nbytes, d))
     spills = sum(map(nbytes, scr))
-    WAITCNT = RDNA3Ops.s_waitcnt(simm16=0)
-    pending:set[int] = set()
+    # outstanding loads oldest first: global/scratch loads return in order on vmcnt, lds ops in order on lgkmcnt but smem out of order
+    vm:list[set[int]] = []
+    lgkm:list[tuple[bool, set[int]]] = []
+    def wait(need:set[int]|None=None):
+      # wait for the loads writing need (all of them if None), younger loads stay in flight
+      nonlocal vm, lgkm
+      vi = max((i for i,r in enumerate(vm) if need is None or r & need), default=-1)
+      li = max((i for i,(_,r) in enumerate(lgkm) if need is None or r & need), default=-1)
+      if li >= 0 and any(smem for smem,_ in lgkm): li = len(lgkm)-1
+      if vi < 0 and li < 0: return
+      vcnt, lcnt = min(len(vm)-1-vi, 63), min(len(lgkm)-1-li, 63)
+      insts.append((None, RDNA3Ops.s_waitcnt(simm16=(vcnt << 10) | (lcnt << 4) | 7)))
+      vm, lgkm = vm[vi+1:], lgkm[li+1:]
     def regs(inst, names=None):
       return {r for n,f in inst._fields if not isinstance(f, dsl.FixedBitField) and (names is None or n in names)
               and isinstance(v:=getattr(inst, n), dsl.Reg) for r in range(v.offset, v.offset+v.sz)}
@@ -525,21 +536,22 @@ class RDNA3Renderer(ISARenderer):
       if u.op is Ops.END: ends[u.src[1]] = len(insts); continue
       if u.op is not Ops.CALL: raise RuntimeError(f"cannot assemble {u.op}")
       if isinstance(u.body.arg.code, dsl.Inst):
-        if pending: insts.append((None, WAITCNT)); pending.clear()
+        wait()
         insts.append((None, u.body.arg.code)); continue
-      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, WAITCNT)); pending.clear()
+      if (op:=u.body.arg.code) is RDNA3Ops.s_barrier: insts.append((None, RDNA3Ops.s_waitcnt(simm16=0))); vm, lgkm = [], []
       if op.func in (RDNA3Ops.DS, RDNA3Ops.SCRATCH):
         addr, off, buf, *data = u.src_without_body
         if is_const(buf): scratch = max(scratch, const_val(off) + 16)
         base = lds[buf.without_after] if op.func is RDNA3Ops.DS else scr.get(buf.without_after, spills)
         u = u.replace(src=(u.body, addr, const(const_val(off) + base), buf, *data))
       inst = encode(u)
-      if pending and (op in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz) or pending & regs(inst)):
-        insts.append((None, WAITCNT)); pending.clear()
+      wait(None if op in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz) else regs(inst))
       insts.append((u, inst))
       if op in TRANS: insts.append((None, RDNA3Ops.s_waitcnt_depctr(simm16=0x0fff)))
-      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void:
-        pending |= regs(inst, ("sdata",) if op.func is RDNA3Ops.SMEM else ("vdst",))
+      # every lds and smem op counts on lgkmcnt, global and scratch stores count on vscnt which nothing waits for
+      dst = regs(inst, ("sdata", "vdst")) if u.dtype is not dtypes.void else set()
+      if op.func in (RDNA3Ops.SMEM, RDNA3Ops.DS): lgkm.append((op.func is RDNA3Ops.SMEM, dst))
+      elif op.func in (RDNA3Ops.GLOBAL, RDNA3Ops.SCRATCH) and dst: vm.append(dst)
     # in CU mode a workgroup's waves share the 1536 vgprs (24 granular) of 2 simds, a workgroup that doesn't fit faults the gpu
     threads = prod(prg.arg.local_size)
     nvgpr = max((r-255 for _,inst in insts for r in regs(inst) if 256 <= r < 512), default=0)
