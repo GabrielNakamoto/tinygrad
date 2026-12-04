@@ -321,7 +321,33 @@ def widen_lane(x:UOp, y:UOp, vec:UOp, i:UOp) -> UOp|None:
   sz = y.dtype.itemsize
   return None if x.dtype.itemsize <= sz else extract_bits(vec, const_val(i)*sz, sz, x.dtype, not dtypes.is_unsigned(y.dtype))
 
+# **** mixed precision fma ****
+# v_fma_mix reads each operand as f16 or f32 (opsel_hi bit), widening f16 operands for free, and can negate them (neg bit)
+@functools.cache
+def mix_op(base:dsl.Opcode, f16:int, neg:int) -> dsl.Opcode:
+  return dsl.Opcode(base.func, *base.args, opsel_hi=f16&3, opsel_hi2=f16>>2, neg=neg)
+def fma_mix(dtype:DType, a:UOp, b:UOp, c:UOp, neg=0) -> UOp|None:
+  widened = [s.op is Ops.CAST and s.src[0].dtype == dtypes.half and not is_const(s.src[0]) for s in (a, b, c)]
+  if dtype == dtypes.float32 and not any(widened) and not neg: return None
+  op = mix_op(RDNA3Ops.v_fma_mix_f32 if dtype == dtypes.float32 else RDNA3Ops.v_fma_mixlo_f16, sum(w << i for i,w in enumerate(widened)), neg)
+  return UOp.ins(op, tuple(s.src[0] if w else s for s,w in zip((a, b, c), widened)), dtype)
+
+# a*b+c, a*b-c and a*b (+ -0.0 keeps the sign of a zero product) as one fma_mix
+def contracted(dtype:DType, x:UOp) -> UOp|None:
+  if x.op is Ops.MULACC: return fma_mix(dtype, x.src[0], x.src[1], x.src[2])
+  if x.op is Ops.MUL: return fma_mix(dtype, x.src[0], x.src[1], const(0.0, dtypes.float32), neg=4)
+  if x.src[0].op is Ops.MUL: return fma_mix(dtype, x.src[0].src[0], x.src[0].src[1], x.src[1], neg=4)
+  return None
+
 isel_matcher = PatternMatcher([
+  # **** mixed precision fma, contracted like a*b+c ****
+  (UPat(Ops.ADD, dtypes.float32, [UPat(Ops.MUL, dtypes.half, name="m").cast(dtypes.float32), UPat.var("c")]), lambda m,c:
+    fma_mix(dtypes.float32, m.src[0].cast(dtypes.float32), m.src[1].cast(dtypes.float32), c)),
+  (UPat((Ops.MULACC, Ops.SUB), dtypes.float32, name="x"), lambda x: contracted(dtypes.float32, x)),
+  (UPat(Ops.MUL, dtypes.float32, [UPat(Ops.CAST, src=(UPat(dtype=dtypes.half),)), UPat()], name="x"), lambda x: contracted(dtypes.float32, x)),
+  (UPat(Ops.ADD, dtypes.float32, [UPat(Ops.CAST, src=(UPat(dtype=dtypes.half),), name="h"), UPat.var("c")]), lambda h,c:
+    fma_mix(dtypes.float32, h, const(1.0, dtypes.float32), c)),
+  (UPat((Ops.MULACC, Ops.SUB, Ops.MUL), dtypes.float32, name="x").cast(dtypes.half), lambda x: contracted(dtypes.half, x)),
   # **** lanes of loaded vectors ****
   (UPat((Ops.ADD, Ops.OR, Ops.CAST), dtypes.uints, name="x"), packed_lanes),
   (UPat(Ops.INDEX, dtypes.int8s+dtypes.int16s, (UPat(Ops.LOAD, name="vec"), UPat.cvar("i")), name="y").cast(dwints, name="x"), widen_lane),
@@ -392,7 +418,7 @@ def imm(x:UOp):
 commutative = {alu_ins(op, dt) for op in (Ops.ADD, Ops.MUL, Ops.MAX) for dt in ISA_DT.values()} - {None} | {
   RDNA3Ops.v_and_b32_e32, RDNA3Ops.v_or_b32_e32, RDNA3Ops.v_xor_b32_e32}
 
-vgpr_operands = {RDNA3Ops.VOP1:(), RDNA3Ops.VOP2:(1,), RDNA3Ops.VOPC:(1,), RDNA3Ops.VOP3:(), RDNA3Ops.GLOBAL:(0, 2),
+vgpr_operands = {RDNA3Ops.VOP1:(), RDNA3Ops.VOP2:(1,), RDNA3Ops.VOPC:(1,), RDNA3Ops.VOP3:(), RDNA3Ops.VOP3P:(), RDNA3Ops.GLOBAL:(0, 2),
   RDNA3Ops.DS:(0, 3), RDNA3Ops.SCRATCH:(0, 3)}
 def literal(s:UOp) -> int|None: return v & 0xffffffff if is_const(s) and dsl._needs_literal(v:=imm(s)) else None
 
