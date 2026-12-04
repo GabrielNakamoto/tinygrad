@@ -99,7 +99,7 @@ def alloc_vregs(ctx:IselContext, x:UOp) -> UOp|None:
 def byte_offset(idx:UOp, size:int=4) -> UOp:
   if is_const(idx): return const(const_val(idx)*size, dtypes.int32)
   if idx.dtype.itemsize < 4: idx = idx.cast(i32(idx.dtype))
-  return idx << const(size.bit_length()-1, idx.dtype)
+  return idx << const(size.bit_length()-1, idx.dtype) if size > 1 else idx
 
 # ***** memory ops *****
 
@@ -351,6 +351,9 @@ isel_matcher = PatternMatcher([
   # **** lanes of loaded vectors ****
   (UPat((Ops.ADD, Ops.OR, Ops.CAST), dtypes.uints, name="x"), packed_lanes),
   (UPat(Ops.INDEX, dtypes.int8s+dtypes.int16s, (UPat(Ops.LOAD, name="vec"), UPat.cvar("i")), name="y").cast(dwints, name="x"), widen_lane),
+  # a loaded unsigned lane bitcast to signed (int8 weights read as uint8 bytes) is sign extended in the same bfe
+  (UPat(Ops.INDEX, (dtypes.uint8, dtypes.uint16), (UPat(Ops.LOAD, name="vec"), UPat.var("i"))).bitcast(dtypes.int8s+dtypes.int16s).named("y")
+    .cast(dwints, name="x"), lambda x,y,vec,i: widen_lane(x, y, vec, i) if is_const(i) else None),
   # **** bool ****
   (UPat.cvar("x").cast(dtypes.bool), lambda x: UOp.ins(RDNA3Ops.s_mov_b32, (const((1 << 32) - 1 if x.val else 0),), dtypes.bool)),
   (UPat(GroupOp.Comparison|{Ops.AND, Ops.OR, Ops.XOR}, dtypes.bool, (UPat(dtype=dtypes.bool), UPat()), name="x"),
