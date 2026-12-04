@@ -291,7 +291,40 @@ pre_isel_matcher = PatternMatcher([
   (UPat(GroupOp.Comparison, src=(UPat(dtype=dwints), UPat()), name="x"), lambda x: recast(x, i32(x.src[0].dtype))),
 ])
 
+# **** lanes of loaded vectors ****
+# bits of the dword at byte b of a vector register, read in place and zero (or sign) extended
+def extract_bits(vec:UOp, b:int, nbytes:int, dtype:DType, signed=False) -> UOp:
+  if nbytes == 4: return UOp.ins(PseudoOps.EXTRACT_REG, (vec, const(b//4)), dtype)
+  return UOp.ins(PseudoOps.EXTRACT_REG, (vec, const(b//4), const(b%4*8), const(8*nbytes), const(int(signed))), dtype)
+
+# where each byte of an unsigned value comes from, as {byte: (vector, byte in vector)}, for values packed from loaded lanes
+def lane_bytes(x:UOp) -> dict[int, tuple[UOp, int]]|None:
+  if not dtypes.is_unsigned(x.dtype): return None
+  if x.op is Ops.INDEX and x.src[0].op is Ops.LOAD and is_const(x.src[1]):
+    return {p:(x.src[0], const_val(x.src[1])*x.dtype.itemsize+p) for p in range(x.dtype.itemsize)}
+  if x.op is Ops.CAST and (m:=lane_bytes(x.src[0])) is not None: return {p:v for p,v in m.items() if p < x.dtype.itemsize}
+  if x.op is Ops.SHL and is_const(x.src[1]) and (sh:=const_val(x.src[1])) % 8 == 0 and (m:=lane_bytes(x.src[0])) is not None:
+    return {p+sh//8:v for p,v in m.items() if p+sh//8 < x.dtype.itemsize}
+  if x.op in (Ops.ADD, Ops.OR) and (a:=lane_bytes(x.src[0])) is not None and (b:=lane_bytes(x.src[1])) is not None and not a.keys() & b.keys():
+    return a | b
+  return None
+
+# consecutive bytes of one dword packed in order are that dword's bits
+def packed_lanes(x:UOp) -> UOp|None:
+  if x.dtype.itemsize > 4 or not (m:=lane_bytes(x)) or set(m) != set(range(len(m))): return None
+  vec, b = m[0]
+  if any(m[p] != (vec, b+p) for p in m) or b//4 != (b+len(m)-1)//4: return None
+  return extract_bits(vec, b, len(m), x.dtype)
+
+# a narrow lane widened by a cast is extracted zero or sign extended
+def widen_lane(x:UOp, y:UOp, vec:UOp, i:UOp) -> UOp|None:
+  sz = y.dtype.itemsize
+  return None if x.dtype.itemsize <= sz else extract_bits(vec, const_val(i)*sz, sz, x.dtype, not dtypes.is_unsigned(y.dtype))
+
 isel_matcher = PatternMatcher([
+  # **** lanes of loaded vectors ****
+  (UPat((Ops.ADD, Ops.OR, Ops.CAST), dtypes.uints, name="x"), packed_lanes),
+  (UPat(Ops.INDEX, dtypes.int8s+dtypes.int16s, (UPat(Ops.LOAD, name="vec"), UPat.cvar("i")), name="y").cast(dwints, name="x"), widen_lane),
   # **** bool ****
   (UPat.cvar("x").cast(dtypes.bool), lambda x: UOp.ins(RDNA3Ops.s_mov_b32, (const((1 << 32) - 1 if x.val else 0),), dtypes.bool)),
   (UPat(GroupOp.Comparison|{Ops.AND, Ops.OR, Ops.XOR}, dtypes.bool, (UPat(dtype=dtypes.bool), UPat()), name="x"),
@@ -374,12 +407,11 @@ def realize_operands(x:UOp):
            or s.op is Ops.AFTER and is_const(s.without_after)}
   return (ret:=x.replace(src=(x.body, *[moves.get(i, s) for i,s in enumerate(src)]))), [*moves.values(), ret]
 
-# lane at byte offset b of a vector register: move its dword, then shift sub dword lanes down
+# lane at byte offset b of a vector register: move its dword, sub dword lanes past its start are shifted down in the same instruction
 def extract(x:UOp, vec:UOp, b:int) -> tuple[UOp, list[UOp]]:
-  mov = UOp.ins(PseudoOps.EXTRACT_REG, (vec, const(b//4)), x.dtype, *vreg(0, x.dtype, VREGS, name=x.key.hex()))
-  if b % 4 == 0: return mov, [mov]
-  sh = UOp.ins(RDNA3Ops.v_lshrrev_b32_e32, (const(b%4*8), mov), x.dtype, *vreg(1, x.dtype, VREGS, name=x.key.hex()))
-  return sh, [mov, sh]
+  bits = () if b % 4 == 0 else (const(b%4*8), const(8*x.dtype.itemsize), const(0))
+  ret = UOp.ins(PseudoOps.EXTRACT_REG, (vec, const(b//4), *bits), x.dtype, *vreg(0, x.dtype, VREGS, name=x.key.hex()))
+  return ret, [ret]
 
 pre_regalloc_matcher = PatternMatcher([
   (UPat(Ops.INDEX, src=(UPat(Ops.CALL, name="vec"), UPat.var("i")), name="x"), lambda x,vec,i:
@@ -428,11 +460,17 @@ def masked_store(x:UOp) -> tuple[UOp, list[UOp]]|None:
   restore = UOp.ins(RDNA3Ops.s_mov_b32, (SAVE_EXEC,), dtypes.uint32, EXEC_REG)
   return x, [save, x.replace(src=x.src[:-1]), restore]
 
+# a dword of a vector register is moved out unless it's allocated in place, bits of it are extracted with one bfe
+def extract_reg(x:UOp) -> tuple[UOp, list[UOp]]:
+  base, idx, *bits = x.src_without_body
+  src, dst = reg_at(base, const_val(idx)), regs(x)[0]
+  if not bits: return x, [] if src is unwrap(rdef(x)) else [UOp.ins(RDNA3Ops.v_mov_b32_e32, (src,), dtypes.uint32, dst)]
+  off, width, signed = bits
+  return x, [UOp.ins(RDNA3Ops.v_bfe_i32 if const_val(signed) else RDNA3Ops.v_bfe_u32, (src, off, width), dtypes.uint32, dst)]
+
 post_regalloc_matcher = PatternMatcher([
   # ***** packed register pseudo ops ******
-  (UPat(Ops.CALL, src=(UPat(), UPat.var("base"), UPat.var("idx")), name="x"), lambda x,base,idx:
-    (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (reg_at(base, const_val(idx)),), dtypes.uint32, *regs(x))])
-    if x.body.arg.code == PseudoOps.EXTRACT_REG else None),
+  (UPat(Ops.CALL, name="x"), lambda x: extract_reg(x) if x.body.arg.code is PseudoOps.EXTRACT_REG else None),
   (UPat(Ops.CALL, name="x"), lambda x:
     (x, [UOp.ins(RDNA3Ops.v_mov_b32_e32, (s,), dtypes.uint32, reg_at(x, i)) for i,s in enumerate(x.src_without_body)])
     if x.body.arg.code == PseudoOps.PACK_REGS else None),
