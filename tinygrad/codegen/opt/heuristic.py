@@ -152,7 +152,8 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # NOTE: this can fail on multireduce with mismatching dimensions, this is okay
   try:
     if (axes:=k.upcastable_dims(reduce=True)) and (k.upcast_size() <= 4 or not k.axes_of(AxisType.UPCAST, reduce=True)) and k.upcast_size() < 64:
-      if (s:=k.full_shape[axes[-1]]) <= 32:
+      # a full unroll on top of an upcast keeps every product live: a renderer with a register budget caps it
+      if (s:=k.full_shape[axes[-1]]) <= 32 and (not k.ren.unroll_reduce_max or k.upcast_size() * s <= 2 * k.ren.unroll_reduce_max):
         k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (0, AxisType.UPCAST)))
         # if it's small, upcast a second reduce dimension too
         if (axes:=k.upcastable_dims(reduce=True)) and s <= 3 and k.full_shape[axes[-1]] <= 3:
