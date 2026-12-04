@@ -1,9 +1,11 @@
 import itertools
 from tinygrad.codegen.opt import Opt, OptOps, KernelOptError
-from tinygrad.helpers import getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
+from tinygrad.helpers import ContextVar, getenv, DEBUG, prod, TC_OPT, TC_SELECT, TC_MIN_GLOBALS, USE_TC, IMAGE
 from tinygrad.uop.ops import Ops, UOp, resolve, AxisType
 from tinygrad.codegen.late.coalesce import image_valid_dims
 from tinygrad.codegen.opt.postrange import Scheduler
+
+GROUP_UNROLL = ContextVar("GROUP_UNROLL", 8)
 
 def unroll_reduces(k:Scheduler) -> Scheduler:
   while (axes:=k.upcastable_dims(reduce=True)) and k.upcast_size() * k.full_shape[axes[-1]] <= k.ren.unroll_reduce_max:
@@ -91,8 +93,12 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
         break
       except KernelOptError: pass
 
-  # no more opt if we are grouping
-  if k.group_for_reduces: return k
+  # when grouping, unroll the loop left in each thread so it issues one wide load per iteration instead of a load and a wait per element
+  if k.group_for_reduces:
+    if GROUP_UNROLL and (axes:=k.upcastable_dims(reduce=True)) and k.full_shape[axes[-1]] >= 2*GROUP_UNROLL.value:
+      try: k.apply_opt(Opt(OptOps.SPLIT, axes[-1], (next(u for u in (GROUP_UNROLL.value, 4, 2) if k.full_shape[axes[-1]] % u == 0), AxisType.UPCAST)))
+      except (KernelOptError, StopIteration): pass
+    return k
 
   # **** below this line need to be optional and benchmarked ****
 
