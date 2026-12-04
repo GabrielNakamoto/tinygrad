@@ -543,6 +543,9 @@ def encode(x:UOp):
 
 # gfx11 doesn't interlock the results of transcendental ops, the next valu could read a stale vgpr: wait for them (va_vdst=0)
 TRANS = {op for name,op in vars(RDNA3Ops).items() if name.split("_")[:2] in [["v", t] for t in ("exp", "log", "rcp", "rsq", "sqrt", "sin", "cos")]}
+# a valu reading the result of one of the last 4 valus gets an s_delay_alu so the simd issues another wave instead of stalling this one
+DELAY_ALU = ContextVar("DELAY_ALU", 1)
+VALU = (RDNA3Ops.VOP1, RDNA3Ops.VOP2, RDNA3Ops.VOP3, RDNA3Ops.VOP3P, RDNA3Ops.VOP3SD, RDNA3Ops.VOPC)
 
 class RDNA3LinearContext(LinearContext):
   # spilled registers get per workitem scratch bytes
@@ -584,6 +587,7 @@ class RDNA3Renderer(ISARenderer):
     spills = sum(map(nbytes, scr))
     # outstanding loads oldest first: global/scratch loads return in order on vmcnt, lds ops in order on lgkmcnt but smem out of order
     vm:list[set[int]] = []
+    valu_dst:list[set[int]] = []
     lgkm:list[tuple[bool, set[int]]] = []
     def wait(need:set[int]|None=None):
       # wait for the loads writing need (all of them if None), younger loads stay in flight
@@ -613,6 +617,11 @@ class RDNA3Renderer(ISARenderer):
         u = u.replace(src=(u.body, addr, const(const_val(off) + base), buf, *data))
       inst = encode(u)
       wait(None if op in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz) else regs(inst))
+      if isinstance(inst, VALU):
+        src = regs(inst, tuple(n for n,_ in inst._fields if n not in ("vdst", "sdst")))
+        if DELAY_ALU and (dist:=next((k for k,w in enumerate(reversed(valu_dst), 1) if w & src), 0)):
+          insts.append((None, RDNA3Ops.s_delay_alu(simm16=dist)))
+        valu_dst = (valu_dst + [regs(inst, ("vdst",))])[-4:]
       insts.append((u, inst))
       if op in TRANS: insts.append((None, RDNA3Ops.s_waitcnt_depctr(simm16=0x0fff)))
       # every lds and smem op counts on lgkmcnt, global and scratch stores count on vscnt which nothing waits for
