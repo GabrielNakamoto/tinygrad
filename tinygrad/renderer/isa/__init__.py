@@ -44,7 +44,7 @@ def register_choices(u:UOp) -> dict[UOp, tuple[UOp, ...]]:
 # list schedule each straight line block: issue the first ready instruction in program order, stall only when none is ready
 # fences (control flow, side effects, physical registers) stay in place and bound the blocks
 def is_fence(u:UOp) -> bool:
-  if u.op in (Ops.CAST, Ops.BITCAST, Ops.CONST): return False
+  if u.op in (Ops.CAST, Ops.BITCAST, Ops.CONST, Ops.AFTER): return False
   return u.op is not Ops.CALL or u.dtype is dtypes.void or any(physical_reg(p) is not None for p in register_choices(u))
 
 def schedule_block(block:list[UOp], latency:Callable[[UOp], int]) -> list[UOp]:
