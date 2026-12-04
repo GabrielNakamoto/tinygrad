@@ -3,7 +3,7 @@ from __future__ import annotations
 import itertools, functools, operator
 from enum import Enum, auto
 from tinygrad.dtype import dtypes, AddrSpace, DType, InvalidType, bitcast, to_storage_scalar
-from tinygrad.helpers import Target, unwrap, ContextVar
+from tinygrad.helpers import Target, unwrap, ContextVar, prod, round_up, ceildiv
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher, GroupOp
 from tinygrad.renderer.amd.elf import assemble_linear
 from tinygrad.codegen.decomp.transcendental import xexp2, xlog2
@@ -474,6 +474,9 @@ def encode(x:UOp):
   if x.dtype is not dtypes.void: fields[dst] = encfield(x)
   return op(**fields)
 
+# gfx11 doesn't interlock the results of transcendental ops, the next valu could read a stale vgpr: wait for them (va_vdst=0)
+TRANS = {op for name,op in vars(RDNA3Ops).items() if name.split("_")[:2] in [["v", t] for t in ("exp", "log", "rcp", "rsq", "sqrt", "sin", "cos")]}
+
 class RDNA3LinearContext(LinearContext):
   # spilled registers get per workitem scratch bytes
   def schedule(self, uops:list[UOp]) -> list[UOp]: return list_schedule(uops, latency) if SCHED else uops
@@ -534,8 +537,13 @@ class RDNA3Renderer(ISARenderer):
       if pending and (op in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz) or pending & regs(inst)):
         insts.append((None, WAITCNT)); pending.clear()
       insts.append((u, inst))
+      if op in TRANS: insts.append((None, RDNA3Ops.s_waitcnt_depctr(simm16=0x0fff)))
       if op.func in (RDNA3Ops.SMEM, RDNA3Ops.GLOBAL, RDNA3Ops.DS, RDNA3Ops.SCRATCH) and u.dtype is not dtypes.void:
         pending |= regs(inst, ("sdata",) if op.func is RDNA3Ops.SMEM else ("vdst",))
+    # in CU mode a workgroup's waves share the 1536 vgprs (24 granular) of 2 simds, a workgroup that doesn't fit faults the gpu
+    threads = prod(prg.arg.local_size)
+    nvgpr = max((r-255 for _,inst in insts for r in regs(inst) if 256 <= r < 512), default=0)
+    if round_up(nvgpr, 24) * ceildiv(ceildiv(threads, 32), 2) > 1536: raise RuntimeError(f"{nvgpr} vgprs don't fit {threads} threads")
     pcs = list(itertools.accumulate((inst.size() for _,inst in insts), initial=0))
     for call,inst in insts:
       if call is not None and call.body.arg.code in (RDNA3Ops.s_cbranch_vccz, RDNA3Ops.s_cbranch_vccnz):
