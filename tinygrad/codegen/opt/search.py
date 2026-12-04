@@ -48,6 +48,8 @@ def _time_program(prg:UOp, var_vals:dict[str, int], args:list[UOp], early_stop:f
 class TimeoutException(Exception): pass
 def timeout_handler(signum, frame):
   if DEBUG >= 2: print("*** BEAM COMPILE TIMEOUT")
+  # an exception raised inside a __del__ is ignored, rearm so the compile still gets interrupted
+  signal.alarm(1)
   raise TimeoutException()
 
 def _try_compile(x:tuple[int,Scheduler]) -> tuple[int, tuple[UOp, float]|None]:
