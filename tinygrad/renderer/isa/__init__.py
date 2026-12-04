@@ -1,7 +1,7 @@
 import itertools, heapq
 from typing import Callable
 from tinygrad.dtype import DType, AddrSpace, dtypes
-from tinygrad.uop.ops import UOp, Ops, PatternMatcher
+from tinygrad.uop.ops import UOp, Ops, PatternMatcher, ProgramInfo
 from tinygrad.renderer import Renderer
 from tinygrad.helpers import ContextVar
 
@@ -70,7 +70,7 @@ def block_pressure(block:list[UOp], order:list[int], size:Callable[[UOp], int], 
 Implicit = Callable[[UOp], tuple[tuple[str, ...], tuple[str, ...]]]
 
 def schedule_block(block:list[UOp], latency:Callable[[UOp], int], size:Callable[[UOp], int]|None=None, live_out:set[UOp]|None=None,
-                   implicit:Implicit|None=None) -> list[UOp]:
+                   implicit:Implicit|None=None, max_inflight:int|None=None) -> list[UOp]:
   pos = {u:i for i,u in enumerate(block)}
   deps: list[set[int]] = [{pos[s] for s in u.src if s in pos} for u in block]
   last_def: dict[UOp|str, int] = {}
@@ -106,6 +106,7 @@ def schedule_block(block:list[UOp], latency:Callable[[UOp], int], size:Callable[
     assert size is not None
     return (size(dv) if (dv:=defs[i]) is not None else 0) - sum(size(v) for v in reads[i] if left[v] == 1 and v not in live_out)
   indeg, ready_at = [len(d) for d in deps], [0]*len(block)
+  long, inflight = [latency(u) > 40 for u in block], set[int]()
   waiting, avail, out, t, live = [(0, i) for i in range(len(block)) if not deps[i]], list[int](), list[UOp](), 0, 0
   heapq.heapify(waiting)
   while waiting or avail:
@@ -113,7 +114,17 @@ def schedule_block(block:list[UOp], latency:Callable[[UOp], int], size:Callable[
     if not avail:
       t = waiting[0][0]
       continue
-    if size is not None and live + net(avail[0]) > budget:
+    # cap the long latency results nobody has read yet: hoisting more loads only queues them behind the others
+    if max_inflight is not None and len(inflight) >= max_inflight and long[avail[0]]:
+      if (short:=[j for j in avail if not long[j]]):
+        i = min(short)
+        avail.remove(i)
+        heapq.heapify(avail)
+      elif waiting:
+        t = waiting[0][0]
+        continue
+      else: i = heapq.heappop(avail)
+    elif size is not None and live + net(avail[0]) > budget:
       i = min(avail, key=lambda j: (net(j), j))
       avail.remove(i)
       heapq.heapify(avail)
@@ -122,6 +133,8 @@ def schedule_block(block:list[UOp], latency:Callable[[UOp], int], size:Callable[
     if size is not None:
       live += net(i)
       for v in reads[i]: left[v] -= 1
+    inflight -= deps[i]
+    if long[i]: inflight.add(i)
     issue, lat = t, latency(u)
     t += lat > 0
     for j in succs[i]:
@@ -130,7 +143,8 @@ def schedule_block(block:list[UOp], latency:Callable[[UOp], int], size:Callable[
   assert len(out) == len(block)
   return out
 
-def list_schedule(uops:list[UOp], latency:Callable[[UOp], int], size:Callable[[UOp], int]|None=None, implicit:Implicit|None=None) -> list[UOp]:
+def list_schedule(uops:list[UOp], latency:Callable[[UOp], int], size:Callable[[UOp], int]|None=None, implicit:Implicit|None=None,
+                  max_inflight:int|None=None) -> list[UOp]:
   # the last position each value is read at, values read past a block stay live through it
   last_read: dict[UOp, int] = {}
   for i,u in enumerate(uops):
@@ -138,7 +152,8 @@ def list_schedule(uops:list[UOp], latency:Callable[[UOp], int], size:Callable[[U
       if (v:=vdef(s)) is not None: last_read[v] = i
   out, block = list[UOp](), list[UOp]()
   def flush(end:int) -> list[UOp]:
-    return schedule_block(block, latency, size, {v for u in block if (v:=vdef(u)) is not None and last_read.get(v, -1) >= end}, implicit)
+    live_out = {v for u in block if (v:=vdef(u)) is not None and last_read.get(v, -1) >= end}
+    return schedule_block(block, latency, size, live_out, implicit, max_inflight)
   for i,u in enumerate(uops):
     if is_fence(u):
       out += flush(i) + [u]
@@ -147,7 +162,8 @@ def list_schedule(uops:list[UOp], latency:Callable[[UOp], int], size:Callable[[U
   return out + flush(len(uops))
 
 class LinearContext:
-  def __init__(self, ren:'ISARenderer'): self.ren, self.stack_size = ren, 0
+  def __init__(self, ren:'ISARenderer', info:ProgramInfo|None=None):
+    self.ren, self.info, self.stack_size = ren, info, 0
   def insert_linearized(self, uops:list[UOp]) -> list[UOp]: return uops
   def schedule(self, uops:list[UOp]) -> list[UOp]: return uops
   def assign_spill_slot(self, r:UOp) -> int: raise NotImplementedError("arch specific")

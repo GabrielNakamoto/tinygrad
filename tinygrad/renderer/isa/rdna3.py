@@ -214,13 +214,15 @@ def route_cast(y:UOp, x:UOp) -> UOp|None:
 
 # **** scheduling ****
 SCHED, SCHED_PRESSURE = ContextVar("SCHED", 1), ContextVar("SCHED_PRESSURE", 0)
+GLOBAL_LAT, VALU_LAT, MAX_LOADS = ContextVar("GLOBAL_LAT", 200), ContextVar("VALU_LAT", 5), ContextVar("MAX_LOADS", 16)
+MANY_WAVES = ContextVar("MANY_WAVES", 768)
 # cycles until a result can be read: memory is far, valu results take a few cycles, the rest emit no instruction
 def latency(u:UOp) -> int:
   if u.op is not Ops.CALL: return 0
   if isinstance(op:=u.body.arg.code, PseudoOps): return 1 if op is PseudoOps.EXTRACT_REG else 0
-  if op.func in (RDNA3Ops.GLOBAL, RDNA3Ops.SCRATCH): return 200
-  if op.func in (RDNA3Ops.SMEM, RDNA3Ops.DS): return 40
-  return 5
+  if op.func in (RDNA3Ops.GLOBAL, RDNA3Ops.SCRATCH): return GLOBAL_LAT.value
+  if op.func in (RDNA3Ops.SMEM, RDNA3Ops.DS): return min(40, GLOBAL_LAT.value)
+  return VALU_LAT.value
 
 # **** lowering passes ****
 # vmin/vmax, with a right shift by a variable amount bounded by its nonnegative source
@@ -557,7 +559,12 @@ def implicit_vcc(u:UOp) -> tuple[tuple[str, ...], tuple[str, ...]]:
 class RDNA3LinearContext(LinearContext):
   # spilled registers get per workitem scratch bytes
   def schedule(self, uops:list[UOp]) -> list[UOp]:
-    return list_schedule(uops, latency, dwords if SCHED_PRESSURE else None, implicit_vcc) if SCHED else uops
+    return list_schedule(uops, latency, dwords if SCHED_PRESSURE else None, implicit_vcc, self.max_loads()) if SCHED else uops
+  # with several waves per simd the others hide the latency, a wave that hoists more loads only queues them in the memory pipe
+  def max_loads(self) -> int|None:
+    if not MAX_LOADS or self.info is None: return None
+    size = [s if isinstance(s, int) else int(s.vmax) if isinstance(s, UOp) else 1 for s in self.info.global_size + self.info.local_size]
+    return MAX_LOADS.value if prod(size) >= 32 * MANY_WAVES.value else None
   def assign_spill_slot(self, r:UOp) -> int:
     if (slot:=self.stack_size) + 4*len(lanes(r)) > 4096: raise RuntimeError("out of scratch offsets")
     self.stack_size += 4*len(lanes(r))
